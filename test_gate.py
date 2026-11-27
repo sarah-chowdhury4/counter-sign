@@ -318,3 +318,28 @@ def test_pi_cannot_approve_own_request_but_can_withdraw_it():
     assert "REFUSED" in out and "own request" in out
     assert cs.payments.intents[pid].status == "requires_capture"
     assert "RELEASED" in cs.handle("pi", "reject")
+
+
+# --- Regressions found in the live run -----------------------------------------------
+
+def test_experimenter_within_budget_is_not_cut_by_rounding():
+    cs, pid, out = approved(spec_json(0.21), cost_cents=55)  # 0.21 h x $2.50 = $0.53 <= $0.55
+    assert "CHECK" not in out
+    assert cs.jobs[pid]["gpu_hours"] == 0.21
+
+
+@pytest.mark.parametrize("make_req", [
+    lambda cs: cs.handle("student", "tiny run, $0.45"),
+    lambda cs: cs.handle("student", "research something tiny"),
+])
+def test_below_stripe_minimum_is_refused(make_req):
+    cs = make(Grok(plan_json(45)))
+    out = make_req(cs)
+    assert "REFUSED" in out and "$0.50" in out
+    assert cs.payments.intents == {}
+
+
+def test_researcher_prompt_gets_gpu_rate():
+    grok = Grok(plan_json(1200))
+    gate.Countersign(gate.FakeStripe(), grok, gpu_rate_cents=250).handle("student", "research x")
+    assert "$2.50 per GPU-hour" in grok.prompts[0]

@@ -11,6 +11,7 @@ import re
 import sys
 from types import SimpleNamespace
 
+STRIPE_MIN_CENTS = 50  # Stripe's minimum charge in USD
 TEST_KEY = re.compile(r"^[sr]k_test_[A-Za-z0-9]{10,}$")
 LIVE_KEY = re.compile(r"^[sr]k_live_")
 DOLLARS = re.compile(r"\$\s?(\d+(?:\.\d{1,2})?)")
@@ -139,7 +140,6 @@ RESEARCHER_PROMPT = (
     "and estimate its cloud compute cost. Reply with JSON only, no prose: "
     '{"experiment": "<short name>", "plan": ["<step>", "<step>", "<step>"], '
     '"cost_cents": <integer US cents>, "summary": "<one sentence>"}. Keep it cheap and specific.\n'
-    "Question: "
 )
 
 EXPERIMENTER_PROMPT = (
@@ -244,7 +244,10 @@ class Countersign:
 
     def research(self, user, question):
         """Researcher agent drafts a plan; it then files the money request under its own name."""
-        data = ask_json(self.ask_grok, RESEARCHER_PROMPT + question)
+        rate = self.gpu_rate_cents
+        data = ask_json(self.ask_grok, RESEARCHER_PROMPT + (
+            f"The lab's cloud GPUs cost {money(rate)} per GPU-hour, so cost_cents = GPU-hours x {rate}.\n"
+            f"Question: {question}"))
         cents = positive(data.get("cost_cents"))
         if cents is None:
             return "\n".join([
@@ -264,6 +267,9 @@ class Countersign:
 
     def hold(self, req, out):
         user = req["by"]
+        if req["cost_cents"] < STRIPE_MIN_CENTS:
+            out.append(f"  REFUSED: under Stripe's {money(STRIPE_MIN_CENTS)} minimum charge. Nothing held.")
+            return "\n".join(out)
         if req["cost_cents"] > self.cap_cents:
             out.append("  REFUSED: over the lab cap. Nothing held.")
             out.append(self.log(f"Request '{req['experiment']}' by @{user} ({money(req['cost_cents'])}) refused: over the lab cap."))
@@ -307,7 +313,7 @@ class Countersign:
     def write_job(self, pid, req):
         """Experimenter agent writes the job spec, only after capture. Code holds it to what was paid for."""
         budget = req["cost_cents"]
-        max_hours = int(budget * 10 / self.gpu_rate_cents) / 10  # round down to 0.1 GPU-hour
+        max_hours = int(budget * 100 / self.gpu_rate_cents) / 100  # most GPU-hours the budget buys
         data = ask_json(self.ask_grok, EXPERIMENTER_PROMPT + (
             f"Experiment: {req['experiment']}. Summary: {req['summary']}. "
             f"Plan: {'; '.join(req.get('plan') or []) or 'none given'}. "
@@ -316,7 +322,7 @@ class Countersign:
         hours = positive(data.get("gpu_hours"), float)
         if hours is None:
             hours = max_hours
-        elif hours > max_hours:
+        elif round(hours * self.gpu_rate_cents) > budget:  # compare money, not rounded hours
             out.append(f"  CHECK: experimenter asked for {hours:g} GPU-hours "
                        f"({money(round(hours * self.gpu_rate_cents))}), but {money(budget)} was approved. "
                        f"Cut to {max_hours:g} GPU-hours.")
