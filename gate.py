@@ -342,6 +342,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--offline", action="store_true", help="use a local fake Stripe instead of Stripe test mode")
     args = ap.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # Grok uses curly quotes; Windows pipes default to cp1252
 
     from dotenv import load_dotenv
 

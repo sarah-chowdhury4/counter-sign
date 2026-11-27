@@ -1,6 +1,6 @@
 # Countersign
 
-**A PhD student's agent asks to spend the lab's grant on compute. Grok reads the request, Stripe holds the money, and only the PI can release it.**
+**A PhD student's research agent asks to spend the lab's grant on compute. Grok plans the experiment, Stripe holds the money, and only the PI can release it.**
 
 [![tests](https://github.com/sarah-chowdhury4/countersign/actions/workflows/tests.yml/badge.svg)](https://github.com/sarah-chowdhury4/countersign/actions/workflows/tests.yml) · Built with Grok (xAI API) and Stripe (test mode) · One Python file
 
@@ -22,15 +22,44 @@ AI agents can now ask to spend money. In a research lab, students (and the agent
 
 ## What it does
 
-| Part | Job | Human decision |
-| --- | --- | --- |
-| Grok | Reads a plain-language request and returns experiment name, cost and summary as JSON. Writes lab-notebook lines. | None. Grok only proposes. |
-| Code (`gate.py`) | Checks Grok's cost, enforces the lab cap, decides who may approve. | None. Rules are fixed in code. |
-| Stripe | Places a hold (authorized, not charged), then captures or cancels it. | **The PI** approves (capture) or rejects (release). |
+| Who | Kind | Job | Can't |
+| --- | --- | --- | --- |
+| `@researcher` | Grok agent | Turns a student's question into a 3-step experiment plan with a cost, then files the money request **under its own name** | Approve anything, see the cap |
+| `@experimenter` | Grok agent | Writes the job spec (command, seeds, GPU-hours) **only after the PI's capture** | Run on a hold or a rejected request, exceed what was paid for |
+| Request reader | Grok | Reads plain requests (`@student: ...`) into experiment, cost and summary | Override a stated `$` amount |
+| Notebook | Grok | Rewrites each decision as a lab-notebook line | Drop a name or an amount |
+| `@student` and others | Human | Ask for experiments, directly or with `research` | Approve or reject |
+| **`@pi`** | **Human** | **Approves (Stripe capture) or rejects (Stripe cancel)** | Approve their own request |
+| `gate.py` | Code | Every rule above, plus the lab cap and Stripe's $0.50 minimum | (It's the referee) |
+| Stripe | Payments | Holds, captures or releases the money | |
 
 ### See it work
 
-A real run: live Grok, local fake Stripe (`--offline`).
+Real runs: live Grok, local fake Stripe (`--offline`). With the agents:
+
+```
+> @student: research does label smoothing help a small ResNet on CIFAR-10?
+  RESEARCHER: A 0.8 GPU-hour paired run checks whether label smoothing 0.1 beats no smoothing for a small ResNet-20 on CIFAR-10. | cost $2.00
+    1. Train CIFAR ResNet-20 from scratch for 50 epochs (SGD, batch 128) with label smoothing 0.0 vs 0.1, two seeds each
+    2. Log final test accuracy for all four runs on the CIFAR-10 test set
+    3. Compare mean test accuracy (smoothing minus baseline) against the seed-to-seed spread
+  @researcher files the request for @student.
+  HOLD PLACED: pi_fake_0001 $2.00 status=requires_capture (Dashboard: Uncaptured). Waiting for @pi.
+> @researcher: approve
+  REFUSED: only @pi can approve. @researcher is not the PI. Money stays on hold.
+> @pi: approve
+  CAPTURED $2.00. Status: succeeded. Experiment can run.
+  JOB READY (experimenter): python train_resnet20_cifar10.py --epochs 50 --batch-size 128 --optimizer sgd --label-smoothing 0.0 0.1 --seeds 2 --log-test-acc | seeds 2 | 0.8 GPU-hours ($2.00 of $2.00 approved)
+  NOTEBOOK: @pi approved 'ls-resnet20-cifar10' ($2.00), requested by @researcher for @student.
+```
+
+When an agent asks for more than was paid for, code cuts it (from a test):
+
+```
+  CHECK: experimenter asked for 10 GPU-hours ($25.00), but $15.00 was approved. Cut to 6 GPU-hours.
+```
+
+Plain requests, reject and the cap:
 
 ```
 > @student: run label smoothing 0.1 vs 0, 3 seeds, about $15 of compute
@@ -57,19 +86,38 @@ A real run: live Grok, local fake Stripe (`--offline`).
 
 ## How it works
 
-1. **Student asks**, typed as `@student: <request>`.
-2. **Grok reads it** and returns `{"experiment", "cost_cents", "summary"}` as JSON.
-3. **Code checks Grok.** If the request states a `$` amount and Grok disagrees, the stated amount wins (`CHECK:` line). A zero, negative or unreadable cost with no stated amount is refused. If Grok is down, the `$` amount is used.
-4. **Code enforces the cap.** Over `CAP_CENTS` is refused before Stripe is called. The cap is never sent to Grok.
+```mermaid
+flowchart LR
+  S[student] -- "research question" --> R[researcher agent<br/>Grok]
+  S -- "plain request" --> G[request reader<br/>Grok]
+  R -- "plan + cost, as @researcher" --> C{gate.py<br/>checks, cap}
+  G -- "cost" --> C
+  C -- "refused" --> N[notebook]
+  C -- "hold" --> H[Stripe<br/>Uncaptured]
+  P[PI] -- "approve" --> X[Stripe capture<br/>Succeeded]
+  P -- "reject" --> Y[Stripe cancel<br/>Canceled]
+  H --> P
+  X --> E[experimenter agent<br/>Grok]
+  E -- "job spec" --> B{gate.py<br/>budget check}
+  B --> J[JOB READY]
+```
+
+1. **Student asks**: a plain request (`@student: <request>`) or a question (`@student: research <question>`).
+2. **Grok reads or plans it.** For `research`, the researcher agent drafts a plan and cost (it's told the lab's GPU rate, never the cap) and files the request as `@researcher`.
+3. **Code checks Grok.** A stated `$` amount beats Grok's figure (`CHECK:` line). A zero, negative or unreadable cost is refused. Under Stripe's $0.50 minimum is refused.
+4. **Code enforces the cap.** Over `CAP_CENTS` is refused before Stripe is called.
 5. **Stripe places a hold:** a PaymentIntent with `capture_method=manual`. Dashboard: **Uncaptured**.
-6. **Only the PI decides.** Anyone else typing `approve` or `reject` is refused and logged. PI `approve` captures (**Succeeded**). PI `reject` cancels (**Canceled**, nothing charged).
-7. **Grok writes the notebook line.** Code checks every `@name` and `$` amount survived the rewrite, or keeps the original line.
+6. **Only the PI decides**, and never on their own request. Anyone else, agents included, is refused and logged. `approve` captures (**Succeeded**); `reject` cancels (**Canceled**).
+7. **The experimenter agent writes the job spec**, only after capture. Code checks GPU-hours × `GPU_RATE_CENTS` against the amount captured and cuts the spec to fit.
+8. **Grok writes the notebook line.** Code checks every `@name` and `$` amount survived, or keeps the original line.
 
 ## Why Grok and Stripe are central
 
 | Service | Used for | Where | Without it |
 | --- | --- | --- | --- |
-| Grok (xAI API, `grok-4.7`) | Turning plain-language requests into a structured cost | `Countersign.read_request` in `gate.py` | Students must type exact costs; no natural requests |
+| Grok (xAI API, `grok-4.7`) | Researcher agent: question to costed experiment plan | `Countersign.research` in `gate.py` | Students must design and cost experiments themselves |
+| Grok | Experimenter agent: approved plan to job spec | `Countersign.write_job` | No runnable spec after approval |
+| Grok | Turning plain-language requests into a structured cost | `Countersign.read_request` | Students must type exact costs; no natural requests |
 | Grok | Lab-notebook lines | `Countersign.log` | Plain log lines only |
 | Stripe PaymentIntents, manual capture | Holding money without charging | `StripePayments.create` | Nothing is reserved: approval would be a promise, not money |
 | Stripe capture / cancel | Charging on PI approval, releasing on rejection | `StripePayments.capture`, `.cancel` | No enforcement: the gate couldn't move or release money |
@@ -107,13 +155,14 @@ python gate.py
 | `XAI_MODEL` | Optional. Blank uses `grok-4.7`. |
 | `PI_USER` | Username allowed to approve (default `pi`). |
 | `CAP_CENTS` | Lab hard cap in cents (default `5000` = $50). |
+| `GPU_RATE_CENTS` | Lab's GPU price per hour in cents (default `250` = $2.50). Used for agent plans and the job budget check. |
 
 The start-up line shows the mode: `Stripe test mode` once a real test key is set, `OFFLINE: fake Stripe` otherwise. No code changes are needed to switch. Watch the holds on the Stripe Dashboard's test-mode Payments page. The demo script is in [demo/script.md](demo/script.md).
 
 ## Engineering
 
-- **28 tests** (`python -m pytest -q`, under a second) cover the hold, PI-only approval, capture, release, the cap, Grok-down fallback, Grok garbage, Grok disagreeing with the stated amount, that the cap never reaches a Grok prompt, the exact Stripe calls (manual-capture hold, capture, cancel), and key handling (missing or placeholder key runs offline, live key refused).
-- Written test-first: the tests were committed before they passed.
+- **49 tests** (`python -m pytest -q`, under a second) cover the hold, PI-only approval, no self-approval, capture, release, the cap, Stripe's minimum, Grok-down fallback, Grok garbage, Grok disagreeing with the stated amount, that the cap never reaches any Grok prompt, both agents (researcher can't approve; experimenter only runs after capture and is cut to budget), the exact Stripe calls, and key handling.
+- Written test-first. Three regression tests come from bugs the live run found: a $0.45 plan under Stripe's minimum, the researcher not knowing the GPU rate, and a rounding error that cut an in-budget job.
 - CI runs the tests and the offline demo on Ubuntu, Windows and macOS.
 - Money is integer cents. Only Stripe test keys are accepted. `.env` is git-ignored.
 
@@ -132,14 +181,15 @@ The start-up line shows the mode: `Stripe test mode` once a real test key is set
 
 - Terminal only. Usernames are typed, not signed in, so the PI check shows the rule, not real authentication.
 - One Stripe test card (`pm_card_visa`). Card holds expire after about 7 days.
-- Pending requests and the notebook live in memory and reset on restart.
+- Pending requests, job specs and the notebook live in memory and reset on restart.
+- The experimenter writes the job spec; it does not launch compute. The command it writes is Grok's and has not been run.
 - Tested: the offline demo with live Grok, and the tests, on Windows 11. The Stripe test-mode path has not run against Stripe's servers yet: it follows Stripe's manual-capture docs, and tests check the exact calls it makes. CI covers Ubuntu, Windows and macOS.
 
 ## Project layout
 
 ```
-gate.py            the whole app: Grok client, Stripe and fake Stripe, the gate, the REPL
-test_gate.py       28 tests, offline
+gate.py            the whole app: Grok client and agents, Stripe and fake Stripe, the gate, the REPL
+test_gate.py       49 tests, offline
 demo/script.md     live demo script and 60-second pitch
 .env.example       config template
 ```
