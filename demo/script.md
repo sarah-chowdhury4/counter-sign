@@ -1,6 +1,14 @@
 # Countersign live demo script
 
-Setup: terminal on the left, Stripe **test mode** Payments page on the right, `python gate.py` already running.
+Visual walkthrough, no keys and no Python: open [index.html](index.html) in a browser.
+
+- Windows: `start demo\index.html`
+- macOS: `open demo/index.html`
+- Linux: `xdg-open demo/index.html`
+
+That page replays the story below. It does not call Grok or Stripe.
+
+Setup for the live run: terminal on the left, Stripe **test mode** Payments page on the right, `python gate.py` already running.
 The start-up line says `Stripe test mode` (real key) or `OFFLINE: fake Stripe` (no key yet; say so out loud).
 Type each line exactly. About 90 seconds.
 

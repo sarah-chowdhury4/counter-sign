@@ -2,12 +2,22 @@
 
 **A PhD student's research agent asks to spend the lab's grant on compute. Grok plans the experiment, Stripe holds the money, and only the PI can release it.**
 
-[![tests](https://github.com/sarah-chowdhury4/countersign/actions/workflows/tests.yml/badge.svg)](https://github.com/sarah-chowdhury4/countersign/actions/workflows/tests.yml) · Built with Grok (xAI API) and Stripe (test mode) · One Python file
+[![tests](https://github.com/sarah-chowdhury4/counter-sign/actions/workflows/tests.yml/badge.svg)](https://github.com/sarah-chowdhury4/counter-sign/actions/workflows/tests.yml) · Built with Grok (xAI API) and Stripe (test mode) · One Python file
 
-See it with no accounts or keys:
+See it with no accounts or keys.
+
+**Browser walkthrough** (a scripted visual of the story; no Python, no Grok, no Stripe). From this folder:
+
+- Windows: `start demo\index.html`
+- macOS: `open demo/index.html`
+- Linux: `xdg-open demo/index.html`
+
+Or double-click [demo/index.html](demo/index.html).
+
+**Real gate, offline:**
 
 ```
-git clone https://github.com/sarah-chowdhury4/countersign && cd countersign
+git clone https://github.com/sarah-chowdhury4/counter-sign && cd counter-sign
 pip install -r requirements.txt
 python gate.py --offline
 ```
@@ -35,7 +45,7 @@ AI agents can now ask to spend money. In a research lab, students (and the agent
 
 ### See it work
 
-Real runs: live Grok, local fake Stripe (`--offline`). With the agents:
+The same story is the browser walkthrough in [demo/index.html](demo/index.html). The transcript below is a real run: live Grok, local fake Stripe (`--offline`). With the agents:
 
 ```
 > @student: research does label smoothing help a small ResNet on CIFAR-10?
@@ -183,6 +193,7 @@ The start-up line shows the mode: `Stripe test mode` once a real test key is set
 - One Stripe test card (`pm_card_visa`). Card holds expire after about 7 days.
 - Pending requests, job specs and the notebook live in memory and reset on restart.
 - The experimenter writes the job spec; it does not launch compute. The command it writes is Grok's and has not been run.
+- [demo/index.html](demo/index.html) replays recorded runs in the browser. It does not call Grok or Stripe.
 - Tested: the offline demo with live Grok, and the tests, on Windows 11. The Stripe test-mode path has not run against Stripe's servers yet: it follows Stripe's manual-capture docs, and tests check the exact calls it makes. CI covers Ubuntu, Windows and macOS.
 
 ## Project layout
@@ -190,6 +201,7 @@ The start-up line shows the mode: `Stripe test mode` once a real test key is set
 ```
 gate.py            the whole app: Grok client and agents, Stripe and fake Stripe, the gate, the REPL
 test_gate.py       49 tests, offline
+demo/index.html    browser walkthrough of the story, no setup
 demo/script.md     live demo script and 60-second pitch
 .env.example       config template
 ```
