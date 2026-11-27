@@ -1,0 +1,271 @@
+"""Countersign: Grok reads experiment requests, Stripe holds the money, only the PI releases it.
+
+Run:  python gate.py            (Stripe test mode + Grok, keys from .env)
+      python gate.py --offline  (local fake Stripe, no keys needed; Grok used only if XAI_API_KEY is set)
+"""
+import argparse
+import itertools
+import json
+import os
+import re
+import sys
+from types import SimpleNamespace
+
+DOLLARS = re.compile(r"\$\s?(\d+(?:\.\d{1,2})?)")
+LINE = re.compile(r"@(\w+):\s*(.+)")
+
+
+def money(cents):
+    return f"${cents / 100:.2f}"
+
+
+def parse_line(line):
+    """'@Name: message' -> ('name', 'message'), or None."""
+    m = LINE.match(line.strip())
+    return (m.group(1).lower(), m.group(2).strip()) if m else None
+
+
+def stated_cents(text):
+    m = DOLLARS.search(text)
+    return round(float(m.group(1)) * 100) if m else None
+
+
+# --- Payments -------------------------------------------------------------------
+
+class StripePayments:
+    """Real Stripe (test mode). A manual-capture PaymentIntent is a hold: authorized, not charged."""
+
+    def __init__(self, api_key):
+        import stripe
+
+        if not api_key.startswith("sk_test_"):
+            sys.exit("Refusing to start: STRIPE_SECRET_KEY must be a test key (sk_test_...).")
+        stripe.api_key = api_key
+        self.stripe = stripe
+
+    def create(self, amount, description):
+        return self.stripe.PaymentIntent.create(
+            amount=amount,
+            currency="usd",
+            payment_method="pm_card_visa",  # Stripe's test card
+            payment_method_types=["card"],
+            capture_method="manual",        # authorize now, charge only on capture
+            confirm=True,
+            description=description,
+        )
+
+    def capture(self, pid):
+        return self.stripe.PaymentIntent.capture(pid)
+
+    def cancel(self, pid):
+        return self.stripe.PaymentIntent.cancel(pid)
+
+
+class FakeStripe:
+    """Local stand-in with the same states Stripe shows: requires_capture -> succeeded | canceled."""
+
+    def __init__(self):
+        self.intents = {}
+        self._ids = itertools.count(1)
+
+    def create(self, amount, description):
+        pid = f"pi_fake_{next(self._ids):04d}"
+        self.intents[pid] = SimpleNamespace(
+            id=pid, amount=amount, amount_received=0, description=description,
+            capture_method="manual", status="requires_capture",
+        )
+        return self.intents[pid]
+
+    def _get(self, pid):
+        intent = self.intents[pid]
+        if intent.status != "requires_capture":
+            raise ValueError(f"{pid} is {intent.status}, not on hold")
+        return intent
+
+    def capture(self, pid):
+        intent = self._get(pid)
+        intent.status, intent.amount_received = "succeeded", intent.amount
+        return intent
+
+    def cancel(self, pid):
+        intent = self._get(pid)
+        intent.status = "canceled"
+        return intent
+
+
+# --- Grok -----------------------------------------------------------------------
+
+def grok_client(api_key, model):
+    """Returns ask(prompt) -> str. Never raises: '' means Grok was unavailable."""
+    from openai import OpenAI
+
+    client = OpenAI(api_key=api_key, base_url="https://api.x.ai/v1", timeout=30)
+
+    def ask(prompt):
+        try:
+            r = client.chat.completions.create(model=model, messages=[{"role": "user", "content": prompt}])
+            return (r.choices[0].message.content or "").strip()
+        except Exception as e:  # keep the demo alive if Grok is slow or down
+            print(f"  (Grok unavailable: {type(e).__name__}: {e})")
+            return ""
+
+    return ask
+
+
+PARSE_PROMPT = (
+    "You read research-lab experiment requests and estimate their compute cost. "
+    'Reply with JSON only, no prose: {"experiment": "<short name>", "cost_cents": <integer US cents>, '
+    '"summary": "<one sentence>"}. If the request states a dollar amount, use it exactly.\n'
+    'Example: "two seeds of the baseline, $8" -> '
+    '{"experiment": "baseline x2 seeds", "cost_cents": 800, "summary": "Re-run the baseline with two seeds."}\n'
+    "Request: "
+)
+
+
+# --- The gate -------------------------------------------------------------------
+
+class Countersign:
+    def __init__(self, payments, ask_grok, pi="pi", cap_cents=5000):
+        self.payments = payments
+        self.ask_grok = ask_grok
+        self.pi = pi.lower()
+        self.cap_cents = cap_cents  # lives here, never in a Grok prompt
+        self.pending = {}           # payment intent id -> request
+        self.notebook = []
+
+    # Grok proposes; this code decides.
+    def read_request(self, text):
+        """Returns (request dict or None, list of output lines)."""
+        out = []
+        raw = self.ask_grok(PARSE_PROMPT + text)
+        try:
+            data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+            grok_cents = int(data["cost_cents"])
+            if grok_cents <= 0:
+                raise ValueError
+        except Exception:
+            data, grok_cents = {}, None
+
+        stated = stated_cents(text)
+        if stated is not None and grok_cents != stated:
+            if grok_cents is not None:
+                out.append(f"  CHECK: Grok said {money(grok_cents)} but the request says {money(stated)}. Using {money(stated)}.")
+            cents = stated
+        elif grok_cents is not None:
+            cents = grok_cents
+        else:
+            out.append("  REFUSED: couldn't read a cost. Add a $ amount. Nothing held.")
+            return None, out
+
+        req = {
+            "experiment": str(data.get("experiment") or text[:40]),
+            "summary": str(data.get("summary") or text),
+            "cost_cents": cents,
+        }
+        return req, out
+
+    def log(self, line):
+        """Grok rewrites the line; code checks every name and amount survived, else keeps the original."""
+        note = self.ask_grok(f"Rewrite as one short lab-notebook line. Keep every @name and $ amount exactly: {line}")
+        facts = re.findall(r"@\w+|\$\d+\.\d\d", line)
+        if not note or "\n" in note or any(f not in note for f in facts):
+            note = line
+        self.notebook.append(note)
+        return f"  NOTEBOOK: {note}"
+
+    def handle(self, user, msg):
+        user = user.lower()
+        words = msg.split()
+        cmd = words[0].lower() if words else ""
+
+        if cmd in ("approve", "reject"):
+            return self.decide(user, cmd, words[1] if len(words) > 1 else None)
+        if cmd == "log":
+            return "\n".join(f"  - {n}" for n in self.notebook) or "  (notebook empty)"
+        return self.request(user, msg)
+
+    def request(self, user, msg):
+        req, out = self.read_request(msg)
+        if req is None:
+            out.append(self.log(f"Request by @{user} refused: no readable cost."))
+            return "\n".join(out)
+        req["by"] = user
+        out.insert(0, f"  GROK: {req['summary']} | cost {money(req['cost_cents'])}")
+        if req["cost_cents"] > self.cap_cents:
+            out.append("  REFUSED: over the lab cap. Nothing held.")
+            out.append(self.log(f"Request '{req['experiment']}' by @{user} ({money(req['cost_cents'])}) refused: over the lab cap."))
+            return "\n".join(out)
+        intent = self.payments.create(req["cost_cents"], f"Countersign: {req['experiment']}")
+        self.pending[intent.id] = req
+        out.append(f"  HOLD PLACED: {intent.id} {money(req['cost_cents'])} status={intent.status} "
+                   f"(Dashboard: Uncaptured). Waiting for @{self.pi}.")
+        return "\n".join(out)
+
+    def decide(self, user, cmd, pid):
+        if not self.pending:
+            return "  Nothing waiting for approval."
+        pid = pid or list(self.pending)[-1]
+        if pid not in self.pending:
+            return f"  No pending request {pid}."
+        if user != self.pi:
+            return "\n".join([
+                f"  REFUSED: only @{self.pi} can {cmd}. @{user} is not the PI. Money stays on hold.",
+                self.log(f"@{user} tried to {cmd} {pid}; refused, not the PI."),
+            ])
+        req = self.pending.pop(pid)
+        if cmd == "approve":
+            intent = self.payments.capture(pid)
+            line = f"  CAPTURED {money(intent.amount_received)}. Status: {intent.status}. Experiment can run."
+        else:
+            intent = self.payments.cancel(pid)
+            line = f"  RELEASED {money(req['cost_cents'])}. Status: {intent.status}. No money charged."
+        done = "approved" if cmd == "approve" else "rejected"
+        return "\n".join([line, self.log(
+            f"@{self.pi} {done} '{req['experiment']}' ({money(req['cost_cents'])}), requested by @{req['by']}.")])
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--offline", action="store_true", help="use a local fake Stripe instead of Stripe test mode")
+    args = ap.parse_args(argv)
+
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    pi = os.getenv("PI_USER", "pi").lower()
+    cap = int(os.getenv("CAP_CENTS", "5000"))
+    xai_key = os.getenv("XAI_API_KEY", "")
+    ask = grok_client(xai_key, os.getenv("XAI_MODEL") or "grok-4") if xai_key else (lambda prompt: "")
+
+    if args.offline:
+        payments, mode = FakeStripe(), "OFFLINE (fake Stripe)"
+    else:
+        key = os.getenv("STRIPE_SECRET_KEY")
+        if not key:
+            sys.exit("STRIPE_SECRET_KEY is missing from .env. Add a sk_test_ key, or run: python gate.py --offline")
+        payments, mode = StripePayments(key), "Stripe test mode"
+
+    import stripe
+
+    cs = Countersign(payments, ask, pi=pi, cap_cents=cap)
+    print(f"Countersign [{mode}, Grok {'on' if xai_key else 'off'}]. PI is @{pi}. "
+          "Type '@name: message' (a request, approve, reject or log). Ctrl+C to quit.")
+    while True:
+        try:
+            line = input("> ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        parsed = parse_line(line)
+        if not parsed:
+            if line.strip():
+                print("  Format: @name: message")
+            continue
+        try:
+            print(cs.handle(*parsed))
+        except stripe.StripeError as e:
+            print(f"  STRIPE ERROR: {e.user_message or e}")
+
+
+if __name__ == "__main__":
+    main()

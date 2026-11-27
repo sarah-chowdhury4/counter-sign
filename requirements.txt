@@ -1,0 +1,4 @@
+stripe
+openai
+python-dotenv
+pytest
