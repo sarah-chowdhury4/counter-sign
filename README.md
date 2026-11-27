@@ -2,11 +2,12 @@
 
 **A PhD student's agent asks to spend the lab's grant on compute. Grok reads the request, Stripe holds the money, and only the PI can release it.**
 
-![tests](https://github.com/GITHUB-USERNAME/REPO-NAME/actions/workflows/tests.yml/badge.svg) · Built with Grok (xAI API) and Stripe (test mode) · One Python file
+[![tests](https://github.com/sarah-chowdhury4/countersign/actions/workflows/tests.yml/badge.svg)](https://github.com/sarah-chowdhury4/countersign/actions/workflows/tests.yml) · Built with Grok (xAI API) and Stripe (test mode) · One Python file
 
 See it with no accounts or keys:
 
 ```
+git clone https://github.com/sarah-chowdhury4/countersign && cd countersign
 pip install -r requirements.txt
 python gate.py --offline
 ```
@@ -101,17 +102,17 @@ python gate.py
 
 | Key | Value |
 | --- | --- |
-| `STRIPE_SECRET_KEY` | `sk_test_...` from the Stripe Dashboard (test mode). Live keys are refused at start-up. |
+| `STRIPE_SECRET_KEY` | `sk_test_...` from the Stripe Dashboard (test mode). While it's missing or still the placeholder, the app runs on a local fake Stripe and says so in its start-up line. Live keys are refused. |
 | `XAI_API_KEY` | From console.x.ai. Optional: without it, put `$` amounts in requests. |
 | `XAI_MODEL` | Optional. Blank uses `grok-4.7`. |
 | `PI_USER` | Username allowed to approve (default `pi`). |
 | `CAP_CENTS` | Lab hard cap in cents (default `5000` = $50). |
 
-Watch the holds on the Stripe Dashboard's test-mode Payments page. The demo script is in [demo/script.md](demo/script.md).
+The start-up line shows the mode: `Stripe test mode` once a real test key is set, `OFFLINE: fake Stripe` otherwise. No code changes are needed to switch. Watch the holds on the Stripe Dashboard's test-mode Payments page. The demo script is in [demo/script.md](demo/script.md).
 
 ## Engineering
 
-- **18 tests** (`python -m pytest -q`, under a second) cover the hold, PI-only approval, capture, release, the cap, Grok-down fallback, Grok garbage, Grok disagreeing with the stated amount, and that the cap never reaches a Grok prompt.
+- **28 tests** (`python -m pytest -q`, under a second) cover the hold, PI-only approval, capture, release, the cap, Grok-down fallback, Grok garbage, Grok disagreeing with the stated amount, that the cap never reaches a Grok prompt, the exact Stripe calls (manual-capture hold, capture, cancel), and key handling (missing or placeholder key runs offline, live key refused).
 - Written test-first: the tests were committed before they passed.
 - CI runs the tests and the offline demo on Ubuntu, Windows and macOS.
 - Money is integer cents. Only Stripe test keys are accepted. `.env` is git-ignored.
@@ -120,7 +121,8 @@ Watch the holds on the Stripe Dashboard's test-mode Payments page. The demo scri
 
 | Symptom | Fix |
 | --- | --- |
-| `STRIPE_SECRET_KEY is missing` | Add a `sk_test_` key to `.env` next to `gate.py`, or run `python gate.py --offline`. |
+| Start-up says `OFFLINE: fake Stripe` | No real test key found. Put a `sk_test_` key in `.env` next to `gate.py`. |
+| `Refusing to start: Live Stripe keys are refused` | Use the test-mode key, not the live one. |
 | `(Grok unavailable: ...)` | Check `XAI_API_KEY` and credit. The demo still works when requests include `$` amounts. |
 | Grok model not found | Set `XAI_MODEL` to a model your xAI console lists. |
 | Payment not on the Dashboard | Switch the Dashboard to test mode. |
@@ -131,13 +133,13 @@ Watch the holds on the Stripe Dashboard's test-mode Payments page. The demo scri
 - Terminal only. Usernames are typed, not signed in, so the PI check shows the rule, not real authentication.
 - One Stripe test card (`pm_card_visa`). Card holds expire after about 7 days.
 - Pending requests and the notebook live in memory and reset on restart.
-- Tested: the offline demo with live Grok, and the tests, on Windows 11. The Stripe test-mode path follows Stripe's manual-capture docs and is covered by the fake in tests. CI covers Ubuntu, Windows and macOS.
+- Tested: the offline demo with live Grok, and the tests, on Windows 11. The Stripe test-mode path has not run against Stripe's servers yet: it follows Stripe's manual-capture docs, and tests check the exact calls it makes. CI covers Ubuntu, Windows and macOS.
 
 ## Project layout
 
 ```
 gate.py            the whole app: Grok client, Stripe and fake Stripe, the gate, the REPL
-test_gate.py       18 tests, offline
+test_gate.py       28 tests, offline
 demo/script.md     live demo script and 60-second pitch
 .env.example       config template
 ```
