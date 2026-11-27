@@ -1,0 +1,18 @@
+# Local, personal and secret files
+local/
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Data, archives, models
+*/data/
+*.tar.gz
+*.zip
+*.pt
+*.pth
+*.ckpt
