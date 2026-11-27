@@ -161,3 +161,47 @@ def test_log_records_refusal_and_decision():
 def test_parse_line():
     assert gate.parse_line("@Student: run it $5") == ("student", "run it $5")
     assert gate.parse_line("no name here") is None
+
+
+# --- Choosing Stripe: placeholder or missing key runs offline, a test key runs Stripe ----
+
+@pytest.mark.parametrize("key", [None, "", "  ", "sk_test_YOUR-KEY", "YOUR-STRIPE-KEY"])
+def test_missing_or_placeholder_key_uses_fake_stripe(key):
+    payments, mode = gate.pick_payments(key)
+    assert isinstance(payments, gate.FakeStripe)
+    assert "OFFLINE" in mode
+
+
+def test_real_test_key_uses_stripe():
+    payments, mode = gate.pick_payments("sk_test_51AbCdEfGhIjKlMnOp")
+    assert isinstance(payments, gate.StripePayments)
+    assert "test mode" in mode
+
+
+@pytest.mark.parametrize("key", ["sk_live_51AbCdEfGhIjKlMnOp", "rk_live_51AbCdEf"])
+def test_live_key_is_refused(key):
+    with pytest.raises(ValueError, match="test key"):
+        gate.pick_payments(key)
+
+
+def test_offline_flag_wins_even_with_a_key():
+    payments, _ = gate.pick_payments("sk_test_51AbCdEfGhIjKlMnOp", offline=True)
+    assert isinstance(payments, gate.FakeStripe)
+
+
+def test_stripe_payments_makes_manual_capture_hold(monkeypatch):
+    import stripe
+
+    calls = []
+    monkeypatch.setattr(stripe.PaymentIntent, "create", lambda **kw: calls.append(("create", kw)) or "pi")
+    monkeypatch.setattr(stripe.PaymentIntent, "capture", lambda pid: calls.append(("capture", pid)))
+    monkeypatch.setattr(stripe.PaymentIntent, "cancel", lambda pid: calls.append(("cancel", pid)))
+    p = gate.StripePayments("sk_test_51AbCdEfGhIjKlMnOp")
+    p.create(1500, "Countersign: x")
+    p.capture("pi_1")
+    p.cancel("pi_2")
+    (_, kw), cap, can = calls
+    assert kw["amount"] == 1500 and kw["currency"] == "usd"
+    assert kw["capture_method"] == "manual" and kw["confirm"] is True
+    assert kw["payment_method"] == "pm_card_visa"
+    assert cap == ("capture", "pi_1") and can == ("cancel", "pi_2")

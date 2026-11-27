@@ -1,6 +1,6 @@
 """Countersign: Grok reads experiment requests, Stripe holds the money, only the PI releases it.
 
-Run:  python gate.py            (Stripe test mode + Grok, keys from .env)
+Run:  python gate.py            (Stripe test mode once a sk_test_ key is in .env; until then, a local fake)
       python gate.py --offline  (local fake Stripe, no keys needed; Grok used only if XAI_API_KEY is set)
 """
 import argparse
@@ -11,6 +11,8 @@ import re
 import sys
 from types import SimpleNamespace
 
+TEST_KEY = re.compile(r"^[sr]k_test_[A-Za-z0-9]{10,}$")
+LIVE_KEY = re.compile(r"^[sr]k_live_")
 DOLLARS = re.compile(r"\$\s?(\d+(?:\.\d{1,2})?)")
 LINE = re.compile(r"@(\w+):\s*(.+)")
 
@@ -38,8 +40,8 @@ class StripePayments:
     def __init__(self, api_key):
         import stripe
 
-        if not api_key.startswith("sk_test_"):
-            sys.exit("Refusing to start: STRIPE_SECRET_KEY must be a test key (sk_test_...).")
+        if not TEST_KEY.match(api_key):
+            raise ValueError("STRIPE_SECRET_KEY must be a Stripe test key (sk_test_...).")
         stripe.api_key = api_key
         self.stripe = stripe
 
@@ -91,6 +93,17 @@ class FakeStripe:
         intent = self._get(pid)
         intent.status = "canceled"
         return intent
+
+
+def pick_payments(key, offline=False):
+    """A real test key -> Stripe test mode. Missing or placeholder key -> local fake. Live key -> refused."""
+    key = (key or "").strip()
+    if LIVE_KEY.match(key):
+        raise ValueError("Live Stripe keys are refused. Use a test key (sk_test_...).")
+    if offline or not TEST_KEY.match(key):
+        why = "--offline" if offline else "no Stripe test key in .env"
+        return FakeStripe(), f"OFFLINE: fake Stripe, {why}"
+    return StripePayments(key), "Stripe test mode"
 
 
 # --- Grok -----------------------------------------------------------------------
@@ -237,13 +250,10 @@ def main(argv=None):
     xai_key = os.getenv("XAI_API_KEY", "")
     ask = grok_client(xai_key, os.getenv("XAI_MODEL") or "grok-4.7") if xai_key else (lambda prompt: "")
 
-    if args.offline:
-        payments, mode = FakeStripe(), "OFFLINE (fake Stripe)"
-    else:
-        key = os.getenv("STRIPE_SECRET_KEY")
-        if not key:
-            sys.exit("STRIPE_SECRET_KEY is missing from .env. Add a sk_test_ key, or run: python gate.py --offline")
-        payments, mode = StripePayments(key), "Stripe test mode"
+    try:
+        payments, mode = pick_payments(os.getenv("STRIPE_SECRET_KEY"), offline=args.offline)
+    except ValueError as e:
+        sys.exit(f"Refusing to start: {e}")
 
     import stripe
 
