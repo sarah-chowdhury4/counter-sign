@@ -231,11 +231,11 @@ def main(argv=None):
 
     from dotenv import load_dotenv
 
-    load_dotenv()
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
     pi = os.getenv("PI_USER", "pi").lower()
     cap = int(os.getenv("CAP_CENTS", "5000"))
     xai_key = os.getenv("XAI_API_KEY", "")
-    ask = grok_client(xai_key, os.getenv("XAI_MODEL") or "grok-4") if xai_key else (lambda prompt: "")
+    ask = grok_client(xai_key, os.getenv("XAI_MODEL") or "grok-4.7") if xai_key else (lambda prompt: "")
 
     if args.offline:
         payments, mode = FakeStripe(), "OFFLINE (fake Stripe)"
