@@ -205,3 +205,116 @@ def test_stripe_payments_makes_manual_capture_hold(monkeypatch):
     assert kw["capture_method"] == "manual" and kw["confirm"] is True
     assert kw["payment_method"] == "pm_card_visa"
     assert cap == ("capture", "pi_1") and can == ("cancel", "pi_2")
+
+
+# --- Researcher agent: drafts a plan from a question, then files the money request itself ----
+
+def plan_json(cost_cents, experiment="label smoothing ablation"):
+    return json.dumps({
+        "experiment": experiment,
+        "plan": ["Train ResNet-18 on CIFAR-10 with smoothing 0.0 and 0.1", "3 seeds each", "Compare test accuracy"],
+        "cost_cents": cost_cents,
+        "summary": "Test whether label smoothing helps a small CIFAR-10 model.",
+    })
+
+
+def test_researcher_files_request_as_agent_and_hold_is_placed():
+    cs = make(Grok(plan_json(1200)))
+    out = cs.handle("student", "research does label smoothing help a small CIFAR-10 model?")
+    assert "RESEARCHER:" in out and "3 seeds each" in out
+    assert "HOLD PLACED" in out
+    (req,) = cs.pending.values()
+    assert req["by"] == "researcher" and req["for"] == "student"
+    assert cs.payments.intents[next(iter(cs.pending))].amount == 1200
+
+
+def test_researcher_plan_over_cap_is_refused():
+    cs = make(Grok(plan_json(12000)))
+    out = cs.handle("student", "research a full architecture search")
+    assert "REFUSED: over the lab cap" in out
+    assert cs.payments.intents == {}
+
+
+@pytest.mark.parametrize("reply", ["", "no idea", plan_json(0), plan_json(-1)])
+def test_researcher_without_usable_cost_places_no_hold(reply):
+    cs = make(Grok(reply))
+    out = cs.handle("student", "research something vague")
+    assert "REFUSED" in out
+    assert cs.payments.intents == {}
+
+
+def test_researcher_agent_cannot_approve():
+    cs = make(Grok(plan_json(1200)))
+    cs.handle("student", "research label smoothing")
+    out = cs.handle("researcher", "approve")
+    assert "REFUSED: only @pi can approve" in out
+    assert len(cs.pending) == 1
+
+
+def test_cap_never_appears_in_researcher_prompt():
+    grok = Grok(plan_json(1200))
+    make(grok, cap_cents=4321).handle("student", "research label smoothing")
+    assert all("4321" not in p and "43.21" not in p for p in grok.prompts)
+
+
+# --- Experimenter agent: writes the job spec only after capture; code holds it to the budget ----
+
+def spec_json(gpu_hours, command="python train.py --smoothing 0.1", seeds=3):
+    return json.dumps({"command": command, "seeds": seeds, "gpu_hours": gpu_hours})
+
+
+def approved(spec_reply, cost_cents=1500, rate=250):
+    cs = gate.Countersign(gate.FakeStripe(), Grok(grok_json(cost_cents), spec_reply), pi="pi",
+                          cap_cents=5000, gpu_rate_cents=rate)
+    cs.handle("student", f"label smoothing run, ${cost_cents / 100:.2f}")
+    pid = next(iter(cs.pending))
+    return cs, pid, cs.handle("pi", "approve")
+
+
+def test_experimenter_writes_job_after_capture():
+    cs, pid, out = approved(spec_json(4))  # 4 GPU-h x $2.50 = $10 <= $15
+    assert out.index("CAPTURED") < out.index("JOB READY")
+    assert "python train.py --smoothing 0.1" in out
+    assert cs.jobs[pid]["gpu_hours"] == 4
+
+
+def test_experimenter_over_budget_is_cut_to_what_was_approved():
+    cs, pid, out = approved(spec_json(10))  # $25 > $15 approved
+    assert "CHECK" in out
+    assert cs.jobs[pid]["gpu_hours"] == 6  # $15 / $2.50
+
+
+@pytest.mark.parametrize("reply", ["", "garbage", spec_json(0), spec_json("lots")])
+def test_experimenter_bad_answer_falls_back_to_full_budget(reply):
+    cs, pid, out = approved(reply)
+    assert "JOB READY" in out
+    assert cs.jobs[pid]["gpu_hours"] == 6
+
+
+def test_experimenter_never_runs_on_reject():
+    grok = Grok(grok_json(1500), spec_json(4))
+    cs = gate.Countersign(gate.FakeStripe(), grok, pi="pi", cap_cents=5000)
+    cs.handle("student", "run it, $15")
+    out = cs.handle("pi", "reject")
+    assert "JOB READY" not in out
+    assert cs.jobs == {}
+    assert not any("job spec" in p.lower() for p in grok.prompts)
+
+
+def test_experimenter_never_runs_while_on_hold():
+    cs = make(Grok(grok_json(1500), spec_json(4)))
+    cs.handle("student", "run it, $15")
+    cs.handle("student", "approve")  # refused
+    assert cs.jobs == {}
+
+
+# --- No self-approval -------------------------------------------------------------
+
+def test_pi_cannot_approve_own_request_but_can_withdraw_it():
+    cs = make(Grok(grok_json(1500)))
+    cs.handle("pi", "my own run, $15")
+    pid = next(iter(cs.pending))
+    out = cs.handle("pi", "approve")
+    assert "REFUSED" in out and "own request" in out
+    assert cs.payments.intents[pid].status == "requires_capture"
+    assert "RELEASED" in cs.handle("pi", "reject")

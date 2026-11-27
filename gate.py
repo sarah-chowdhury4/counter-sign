@@ -134,16 +134,53 @@ PARSE_PROMPT = (
     "Request: "
 )
 
+RESEARCHER_PROMPT = (
+    "You are a research assistant in an ML lab. Turn the question into one small, concrete experiment "
+    "and estimate its cloud compute cost. Reply with JSON only, no prose: "
+    '{"experiment": "<short name>", "plan": ["<step>", "<step>", "<step>"], '
+    '"cost_cents": <integer US cents>, "summary": "<one sentence>"}. Keep it cheap and specific.\n'
+    "Question: "
+)
+
+EXPERIMENTER_PROMPT = (
+    "You are an ML experimenter. Write the job spec for this approved experiment. "
+    'Reply with JSON only, no prose: {"command": "<one shell command>", "seeds": <integer>, '
+    '"gpu_hours": <number>}. Stay within the approved budget.\n'
+)
+
+
+def ask_json(ask, prompt):
+    """Ask Grok for a JSON object. Returns {} on anything that isn't one."""
+    raw = ask(prompt)
+    try:
+        data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def positive(value, kind=int):
+    """kind(value) if it is > 0, else None."""
+    try:
+        v = kind(value)
+        return v if v > 0 else None
+    except (TypeError, ValueError):
+        return None
+
 
 # --- The gate -------------------------------------------------------------------
 
 class Countersign:
-    def __init__(self, payments, ask_grok, pi="pi", cap_cents=5000):
+    RESEARCHER = "researcher"  # agents act under their own names, so the gate treats them like any requester
+
+    def __init__(self, payments, ask_grok, pi="pi", cap_cents=5000, gpu_rate_cents=250):
         self.payments = payments
         self.ask_grok = ask_grok
         self.pi = pi.lower()
         self.cap_cents = cap_cents  # lives here, never in a Grok prompt
+        self.gpu_rate_cents = gpu_rate_cents
         self.pending = {}           # payment intent id -> request
+        self.jobs = {}              # payment intent id -> job spec (only after capture)
         self.notebook = []
 
     # Grok proposes; this code decides.
@@ -195,15 +232,38 @@ class Countersign:
             return self.decide(user, cmd, words[1] if len(words) > 1 else None)
         if cmd == "log":
             return "\n".join(f"  - {n}" for n in self.notebook) or "  (notebook empty)"
-        return self.request(user, msg)
-
-    def request(self, user, msg):
+        if cmd == "research":
+            return self.research(user, msg[len(words[0]):].strip())
         req, out = self.read_request(msg)
         if req is None:
             out.append(self.log(f"Request by @{user} refused: no readable cost."))
             return "\n".join(out)
         req["by"] = user
         out.insert(0, f"  GROK: {req['summary']} | cost {money(req['cost_cents'])}")
+        return self.hold(req, out)
+
+    def research(self, user, question):
+        """Researcher agent drafts a plan; it then files the money request under its own name."""
+        data = ask_json(self.ask_grok, RESEARCHER_PROMPT + question)
+        cents = positive(data.get("cost_cents"))
+        if cents is None:
+            return "\n".join([
+                "  REFUSED: the researcher agent gave no usable plan or cost. Nothing held.",
+                self.log(f"Research for @{user} refused: no usable plan."),
+            ])
+        steps = [str(s) for s in data.get("plan") or []][:5]
+        req = {
+            "experiment": str(data.get("experiment") or question[:40]),
+            "summary": str(data.get("summary") or question),
+            "cost_cents": cents, "by": self.RESEARCHER, "for": user, "plan": steps,
+        }
+        out = [f"  RESEARCHER: {req['summary']} | cost {money(cents)}"]
+        out += [f"    {i}. {s}" for i, s in enumerate(steps, 1)]
+        out.append(f"  @{self.RESEARCHER} files the request for @{user}.")
+        return self.hold(req, out)
+
+    def hold(self, req, out):
+        user = req["by"]
         if req["cost_cents"] > self.cap_cents:
             out.append("  REFUSED: over the lab cap. Nothing held.")
             out.append(self.log(f"Request '{req['experiment']}' by @{user} ({money(req['cost_cents'])}) refused: over the lab cap."))
@@ -225,16 +285,51 @@ class Countersign:
                 f"  REFUSED: only @{self.pi} can {cmd}. @{user} is not the PI. Money stays on hold.",
                 self.log(f"@{user} tried to {cmd} {pid}; refused, not the PI."),
             ])
+        if cmd == "approve" and self.pending[pid]["by"] == self.pi:
+            return "\n".join([
+                f"  REFUSED: @{self.pi} can't approve their own request. Money stays on hold (reject to withdraw it).",
+                self.log(f"@{self.pi} tried to approve their own request {pid}; refused."),
+            ])
         req = self.pending.pop(pid)
+        lines = []
         if cmd == "approve":
             intent = self.payments.capture(pid)
-            line = f"  CAPTURED {money(intent.amount_received)}. Status: {intent.status}. Experiment can run."
+            lines.append(f"  CAPTURED {money(intent.amount_received)}. Status: {intent.status}. Experiment can run.")
+            lines += self.write_job(pid, req)
         else:
             intent = self.payments.cancel(pid)
-            line = f"  RELEASED {money(req['cost_cents'])}. Status: {intent.status}. No money charged."
+            lines.append(f"  RELEASED {money(req['cost_cents'])}. Status: {intent.status}. No money charged.")
         done = "approved" if cmd == "approve" else "rejected"
-        return "\n".join([line, self.log(
-            f"@{self.pi} {done} '{req['experiment']}' ({money(req['cost_cents'])}), requested by @{req['by']}.")])
+        who = f"@{req['by']}" + (f" for @{req['for']}" if req.get("for") else "")
+        lines.append(self.log(f"@{self.pi} {done} '{req['experiment']}' ({money(req['cost_cents'])}), requested by {who}."))
+        return "\n".join(lines)
+
+    def write_job(self, pid, req):
+        """Experimenter agent writes the job spec, only after capture. Code holds it to what was paid for."""
+        budget = req["cost_cents"]
+        max_hours = int(budget * 10 / self.gpu_rate_cents) / 10  # round down to 0.1 GPU-hour
+        data = ask_json(self.ask_grok, EXPERIMENTER_PROMPT + (
+            f"Experiment: {req['experiment']}. Summary: {req['summary']}. "
+            f"Plan: {'; '.join(req.get('plan') or []) or 'none given'}. "
+            f"Approved budget: {money(budget)} at {money(self.gpu_rate_cents)} per GPU-hour."))
+        out = []
+        hours = positive(data.get("gpu_hours"), float)
+        if hours is None:
+            hours = max_hours
+        elif hours > max_hours:
+            out.append(f"  CHECK: experimenter asked for {hours:g} GPU-hours "
+                       f"({money(round(hours * self.gpu_rate_cents))}), but {money(budget)} was approved. "
+                       f"Cut to {max_hours:g} GPU-hours.")
+            hours = max_hours
+        job = {
+            "command": str(data.get("command") or f"# write the command for: {req['experiment']}"),
+            "seeds": positive(data.get("seeds")) or 1,
+            "gpu_hours": hours,
+        }
+        self.jobs[pid] = job
+        out.append(f"  JOB READY (experimenter): {job['command']} | seeds {job['seeds']} | "
+                   f"{hours:g} GPU-hours ({money(round(hours * self.gpu_rate_cents))} of {money(budget)} approved)")
+        return out
 
 
 def main(argv=None):
@@ -257,9 +352,9 @@ def main(argv=None):
 
     import stripe
 
-    cs = Countersign(payments, ask, pi=pi, cap_cents=cap)
+    cs = Countersign(payments, ask, pi=pi, cap_cents=cap, gpu_rate_cents=int(os.getenv("GPU_RATE_CENTS", "250")))
     print(f"Countersign [{mode}, Grok {'on' if xai_key else 'off'}]. PI is @{pi}. "
-          "Type '@name: message' (a request, approve, reject or log). Ctrl+C to quit.")
+          "Type '@name: message': a request, 'research <question>', approve, reject or log. Ctrl+C to quit.")
     while True:
         try:
             line = input("> ")
