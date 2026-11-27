@@ -15,4 +15,5 @@ jobs:
       - run: python -m pytest -q
       - name: Offline demo (fake Stripe, no keys)
         shell: bash
-        run: printf '%s\n' '@student: test run $5' '@student: approve' '@pi: approve' '@pi: log' | python gate.py --offline
+        run: |
+          printf '%s\n' '@student: test run $5' '@student: approve' '@pi: approve' '@pi: log' | python gate.py --offline
